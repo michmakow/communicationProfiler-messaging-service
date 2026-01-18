@@ -1,0 +1,148 @@
+## ---------------------------------------------------------
+##  .NET / C# Gitignore
+##  Covers: .NET 6–9, Azure, ASP.NET, Clean Architecture,
+##          Docker, Rider, VSCode, OpenAI keys, logs.
+## ---------------------------------------------------------
+
+# Build results
+bin/
+obj/
+out/
+artifacts/
+publish/
+*.nupkg
+
+# VS / VS Code cache
+.vs/
+.vscode/
+.vscode-test/
+
+# Rider / JetBrains
+.idea/
+*.sln.iml
+
+# User-specific files
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Logs
+logs/
+*.log
+*.tld
+*.trace
+*.etl
+*.diagsession
+
+# Generated files
+Generated/
+GeneratedFiles/
+Generated_Code/
+
+# DOTNET watch files
+*.dotnetwatch.json
+
+# Coverage
+coverage/
+*.coverage
+*.coveragexml
+TestResults/
+*.trx
+
+# Azure OpenAI / OpenAI
+openai_config.json
+AzureOpenAI.key
+*.azureopenai.json
+*.openai.json
+
+# Configuration / secrets
+appsettings.*.local.json
+appsettings.Development.json
+secrets.json
+*.secret.json
+**/UserSecrets/
+deploy.settings.json
+
+# Certificates
+*.pfx
+*.p12
+*.cer
+*.key
+*.pem
+
+# Docker
+docker-compose.override.yml
+*.tgz
+*.tar
+*.img
+Dockerfile.*
+
+# OS specific
+Thumbs.db
+.DS_Store
+ehthumbs.db
+
+# Environment files
+.env
+*.env
+.env.*
+
+# Temporary files
+*.tmp
+*.temp
+*.cache
+*.bak
+*.swp
+
+# Packages folder
+packages/
+*.snupkg
+
+# Resharper
+_ReSharper*/
+*.[Rr]e[Ss]harper
+
+# NuGet packages
+*.nupkg
+*.nuget.props
+*.nuget.targets
+
+# Publish outputs
+publish-output/
+wwwroot/dist/
+wwwroot/lib/
+
+# Node (if frontend included)
+node_modules/
+npm-debug.log
+yarn-debug.log
+yarn-error.log
+
+# Rider settings
+.idea/
+*.iml
+
+# Azure Functions local tools
+.localtoolsettings.json
+
+# SQLite (if ever used locally)
+*.db
+*.db-shm
+*.db-wal
+
+# Jupyter Notebook (if used)
+.ipynb_checkpoints/
+*.ipynb
+
+# Terraform (if used for Azure infra)
+.terraform/
+terraform.tfstate
+terraform.tfstate.backup
+
+# JetBrains dotCover
+dotCover/
+*.dotCover
+
+# Others
+*.orig
