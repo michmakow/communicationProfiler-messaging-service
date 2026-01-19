@@ -7,6 +7,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="MailKit" Version="4.8.0" />
+    <PackageReference Include="Microsoft.Extensions.Options" Version="9.0.0" />
     <ProjectReference Include="..\CommunicationProfiler.Messaging.Application\CommunicationProfiler.Messaging.Application.csproj" />
     <ProjectReference Include="..\CommunicationProfiler.Messaging.Domain\CommunicationProfiler.Messaging.Domain.csproj" />
   </ItemGroup>
