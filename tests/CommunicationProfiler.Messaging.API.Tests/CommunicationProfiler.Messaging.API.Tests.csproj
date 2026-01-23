@@ -15,7 +15,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\CommunicationProfiler.Messaging.API\CommunicationProfiler.Messaging.Service.csproj" />
+    <ProjectReference Include="..\..\src\CommunicationProfiler.Messaging.API\CommunicationProfiler.Messaging.API.csproj" />
   </ItemGroup>
 
   <ItemGroup>

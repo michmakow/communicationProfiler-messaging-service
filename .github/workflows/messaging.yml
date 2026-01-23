@@ -1,0 +1,303 @@
+name: Messaging Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        type: choice
+        options: [dev, prod]
+        default: dev
+        required: true
+  push:
+    branches: [ main ]
+    paths:
+      - "src/**"
+      - ".github/workflows/messaging.yml"
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: messaging-${{ inputs.environment || 'dev' }}
+  cancel-in-progress: false
+
+jobs:
+  build_deploy:
+    name: Build & Deploy Messaging
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'dev' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+
+      - name: Restore
+        run: dotnet restore
+
+      - name: Build
+        run: dotnet build -c Release --no-restore
+
+      - name: Publish & Zip artifacts
+        shell: bash
+        run: |
+          rm -rf publish/api
+          dotnet publish -c Release --no-build -o publish/api src/CommunicationProfiler.Messaging.API/CommunicationProfiler.Messaging.API.csproj
+          (cd publish/api && zip -r ../../api.zip .)
+          ls -la api.zip
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Show target
+        shell: bash
+        run: |
+          echo "ENV=${{ inputs.environment || 'dev' }}"
+          echo "RG=${{ vars.AZURE_RESOURCE_GROUP }}"
+
+      - name: Resolve App Configuration name
+        id: appcfg
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RG="${{ vars.AZURE_RESOURCE_GROUP }}"
+          ENV="${{ inputs.environment || 'dev' }}"
+
+          if [ -z "$RG" ]; then
+            echo "AZURE_RESOURCE_GROUP is empty."
+            exit 1
+          fi
+
+          env_lower=$(echo "$ENV" | tr '[:upper:]' '[:lower:]')
+          rg_lower=$(echo "$RG" | tr '[:upper:]' '[:lower:]')
+
+          appcfg_prefix="${rg_lower}-${env_lower}-"
+          appcfg_matches=$(az appconfig list -g "$RG" \
+            --query "[?starts_with(name, '$appcfg_prefix') && ends_with(name, '-appcfg')].name" -o tsv || true)
+
+          appcfg_count=$(echo "$appcfg_matches" | sed '/^$/d' | wc -l | tr -d ' ')
+          if [ "$appcfg_count" -eq 0 ]; then
+            echo "No App Configuration store found for prefix '$appcfg_prefix' in $RG."
+            exit 1
+          fi
+          if [ "$appcfg_count" -gt 1 ]; then
+            echo "Multiple App Configuration stores found; aborting:"
+            echo "$appcfg_matches"
+            exit 1
+          fi
+
+          APP_CONFIG_NAME=$(echo "$appcfg_matches" | head -n 1)
+          echo "App Configuration name: $APP_CONFIG_NAME"
+          echo "app_config_name=$APP_CONFIG_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve messaging resources
+        id: msg
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RG="${{ vars.AZURE_RESOURCE_GROUP }}"
+          ENV="${{ inputs.environment || 'dev' }}"
+          APP_CONFIG="${{ steps.appcfg.outputs.app_config_name }}"
+
+          if [ -z "$RG" ]; then
+            echo "AZURE_RESOURCE_GROUP is empty."
+            exit 1
+          fi
+          if [ -z "$APP_CONFIG" ]; then
+            echo "App Configuration name missing."
+            exit 1
+          fi
+
+          get_val () {
+            az appconfig kv show \
+              --name "$APP_CONFIG" \
+              --auth-mode login \
+              --key "$1" \
+              --label "$ENV" \
+              --query "value" -o tsv
+          }
+
+          get_val_optional () {
+            az appconfig kv show \
+              --name "$APP_CONFIG" \
+              --auth-mode login \
+              --key "$1" \
+              --label "$ENV" \
+              --query "value" -o tsv 2>/dev/null || true
+          }
+
+          KEY_VAULT_NAME="$(get_val 'cp:keyvault:name')"
+          MSG_APP_NAME="$(get_val_optional 'cp:messaging:appName')"
+          MSG_AI_NAME="$(get_val_optional 'cp:messaging:appInsightsName')"
+
+          env_lower=$(echo "$ENV" | tr '[:upper:]' '[:lower:]')
+          rg_lower=$(echo "$RG" | tr '[:upper:]' '[:lower:]')
+          prefix="${rg_lower}-${env_lower}-"
+
+          if [ -z "$MSG_APP_NAME" ]; then
+            webapps=$(az webapp list -g "$RG" --query "[].name" -o tsv || true)
+            matches=()
+            while IFS= read -r name; do
+              [ -z "$name" ] && continue
+              name_lower=$(echo "$name" | tr '[:upper:]' '[:lower:]')
+              if [[ "$name_lower" == "${prefix}"*"-msg" ]]; then
+                matches+=("$name")
+              fi
+            done <<< "$webapps"
+            if [ "${#matches[@]}" -eq 0 ]; then
+              echo "No messaging webapp found for prefix '$prefix' and suffix '-msg' in $RG."
+              exit 1
+            fi
+            if [ "${#matches[@]}" -gt 1 ]; then
+              echo "Multiple messaging webapps found:"
+              printf '%s\n' "${matches[@]}"
+              exit 1
+            fi
+            MSG_APP_NAME="${matches[0]}"
+          fi
+
+          if [ -z "$MSG_AI_NAME" ]; then
+            appis=$(az monitor app-insights component list -g "$RG" --query "[].name" -o tsv || true)
+            matches=()
+            while IFS= read -r name; do
+              [ -z "$name" ] && continue
+              name_lower=$(echo "$name" | tr '[:upper:]' '[:lower:]')
+              if [[ "$name_lower" == "${prefix}"*"-appi-msg" ]]; then
+                matches+=("$name")
+              fi
+            done <<< "$appis"
+            if [ "${#matches[@]}" -eq 0 ]; then
+              echo "No messaging App Insights found for prefix '$prefix' and suffix '-appi-msg' in $RG."
+              exit 1
+            fi
+            if [ "${#matches[@]}" -gt 1 ]; then
+              echo "Multiple messaging App Insights found:"
+              printf '%s\n' "${matches[@]}"
+              exit 1
+            fi
+            MSG_AI_NAME="${matches[0]}"
+          fi
+
+          if [ -z "$KEY_VAULT_NAME" ]; then
+            echo "Key Vault name not found in App Configuration."
+            exit 1
+          fi
+
+          echo "messaging_app_name=$MSG_APP_NAME" >> "$GITHUB_OUTPUT"
+          echo "messaging_app_insights_name=$MSG_AI_NAME" >> "$GITHUB_OUTPUT"
+          echo "key_vault_name=$KEY_VAULT_NAME" >> "$GITHUB_OUTPUT"
+
+          echo "Messaging app: $MSG_APP_NAME"
+          echo "Messaging App Insights: $MSG_AI_NAME"
+          echo "Key Vault: $KEY_VAULT_NAME"
+
+      - name: Update SMTP secrets and app settings
+        shell: bash
+        env:
+          SMTP_HOST: ${{ vars.SMTP_HOST }}
+          SMTP_PORT: ${{ vars.SMTP_PORT }}
+          SMTP_USE_SSL: ${{ vars.SMTP_USE_SSL }}
+          SMTP_USER_NAME: ${{ vars.SMTP_USER_NAME }}
+          SMTP_FROM_ADDRESS: ${{ vars.SMTP_FROM_ADDRESS }}
+          SMTP_FROM_NAME: ${{ vars.SMTP_FROM_NAME }}
+          SMTP_TO_ADDRESS: ${{ vars.SMTP_TO_ADDRESS }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          RG="${{ vars.AZURE_RESOURCE_GROUP }}"
+          APP_NAME="${{ steps.msg.outputs.messaging_app_name }}"
+          KV_NAME="${{ steps.msg.outputs.key_vault_name }}"
+          AI_NAME="${{ steps.msg.outputs.messaging_app_insights_name }}"
+
+          if [ -z "$APP_NAME" ]; then
+            echo "Messaging app name is empty."
+            exit 1
+          fi
+          if [ -z "$KV_NAME" ]; then
+            echo "Key Vault name is empty."
+            exit 1
+          fi
+
+          set_secret () {
+            local name="$1"
+            local value="$2"
+            if [ -z "$value" ]; then
+              echo "Missing value for $name."
+              exit 1
+            fi
+            az keyvault secret set --vault-name "$KV_NAME" --name "$name" --value "$value" --query id -o tsv
+          }
+
+          SMTP_HOST_ID=$(set_secret "smtp-host" "$SMTP_HOST")
+          SMTP_PORT_ID=$(set_secret "smtp-port" "$SMTP_PORT")
+          SMTP_USE_SSL_ID=$(set_secret "smtp-use-ssl" "$SMTP_USE_SSL")
+          SMTP_USER_NAME_ID=$(set_secret "smtp-user-name" "$SMTP_USER_NAME")
+          SMTP_PASSWORD_ID=$(set_secret "smtp-password" "$SMTP_PASSWORD")
+          SMTP_FROM_ADDRESS_ID=$(set_secret "smtp-from-address" "$SMTP_FROM_ADDRESS")
+          SMTP_FROM_NAME_ID=$(set_secret "smtp-from-name" "$SMTP_FROM_NAME")
+          SMTP_TO_ADDRESS_ID=$(set_secret "smtp-to-address" "$SMTP_TO_ADDRESS")
+
+          settings=()
+          settings+=("Smtp__Host=@Microsoft.KeyVault(SecretUri=$SMTP_HOST_ID)")
+          settings+=("Smtp__Port=@Microsoft.KeyVault(SecretUri=$SMTP_PORT_ID)")
+          settings+=("Smtp__UseSsl=@Microsoft.KeyVault(SecretUri=$SMTP_USE_SSL_ID)")
+          settings+=("Smtp__UserName=@Microsoft.KeyVault(SecretUri=$SMTP_USER_NAME_ID)")
+          settings+=("Smtp__Password=@Microsoft.KeyVault(SecretUri=$SMTP_PASSWORD_ID)")
+          settings+=("Smtp__FromAddress=@Microsoft.KeyVault(SecretUri=$SMTP_FROM_ADDRESS_ID)")
+          settings+=("Smtp__FromName=@Microsoft.KeyVault(SecretUri=$SMTP_FROM_NAME_ID)")
+          settings+=("Smtp__ToAddress=@Microsoft.KeyVault(SecretUri=$SMTP_TO_ADDRESS_ID)")
+          settings+=("WEBSITE_RUN_FROM_PACKAGE=1")
+          settings+=("ASPNETCORE_ENVIRONMENT=Production")
+
+          if [ -n "$AI_NAME" ]; then
+            AI_CONNECTION_STRING=$(az monitor app-insights component show \
+              --app "$AI_NAME" \
+              --resource-group "$RG" \
+              --query "connectionString" -o tsv || true)
+            if [ -n "$AI_CONNECTION_STRING" ]; then
+              settings+=("APPLICATIONINSIGHTS_CONNECTION_STRING=$AI_CONNECTION_STRING")
+            fi
+          fi
+
+          az webapp config appsettings set \
+            --resource-group "$RG" \
+            --name "$APP_NAME" \
+            --settings "${settings[@]}" > /dev/null
+
+          echo "SMTP and App Insights settings applied for $APP_NAME."
+
+      - name: Deploy to Web App (zip deploy)
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ steps.msg.outputs.messaging_app_name }}
+          package: api.zip
+
+      - name: Set startup command
+        shell: bash
+        run: |
+          RG="${{ vars.AZURE_RESOURCE_GROUP }}"
+          APP_NAME="${{ steps.msg.outputs.messaging_app_name }}"
+          az webapp config set \
+            --resource-group "$RG" \
+            --name "$APP_NAME" \
+            --startup-file "dotnet CommunicationProfiler.Messaging.API.dll" > /dev/null
+
+      - name: Restart Messaging app
+        shell: bash
+        run: |
+          RG="${{ vars.AZURE_RESOURCE_GROUP }}"
+          APP_NAME="${{ steps.msg.outputs.messaging_app_name }}"
+          az webapp restart --resource-group "$RG" --name "$APP_NAME" > /dev/null
