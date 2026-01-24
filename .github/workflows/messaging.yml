@@ -59,6 +59,9 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
+      - name: Install App Insights CLI extension
+        run: az extension show --name application-insights > /dev/null 2>&1 || az extension add --name application-insights
+
       - name: Show target
         shell: bash
         run: |
@@ -169,7 +172,7 @@ jobs:
           fi
 
           if [ -z "$MSG_AI_NAME" ]; then
-            appis=$(az monitor app-insights component list -g "$RG" --query "[].name" -o tsv || true)
+            appis=$(az resource list -g "$RG" --resource-type "Microsoft.Insights/components" --query "[].name" -o tsv || true)
             matches=()
             while IFS= read -r name; do
               [ -z "$name" ] && continue
@@ -202,6 +205,47 @@ jobs:
           echo "Messaging app: $MSG_APP_NAME"
           echo "Messaging App Insights: $MSG_AI_NAME"
           echo "Key Vault: $KEY_VAULT_NAME"
+
+      - name: Ensure Key Vault Secrets Officer role
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RG="${{ vars.AZURE_RESOURCE_GROUP }}"
+          KV_NAME="${{ steps.msg.outputs.key_vault_name }}"
+          SP_OBJECT_ID="${{ vars.AZURE_CLIENT_OBJECT_ID }}"
+
+          if [ -z "$KV_NAME" ]; then
+            echo "Key Vault name is empty."
+            exit 1
+          fi
+
+          if [ -z "$SP_OBJECT_ID" ]; then
+            SP_OBJECT_ID=$(az ad sp show --id "${{ secrets.AZURE_CLIENT_ID }}" --query id -o tsv 2>/dev/null || true)
+          fi
+          if [ -z "$SP_OBJECT_ID" ]; then
+            echo "Unable to resolve service principal object id. Set AZURE_CLIENT_OBJECT_ID in GitHub Environment variables."
+            exit 1
+          fi
+
+          KV_ID=$(az keyvault show -g "$RG" -n "$KV_NAME" --query id -o tsv)
+          existing=$(az role assignment list \
+            --assignee-object-id "$SP_OBJECT_ID" \
+            --scope "$KV_ID" \
+            --query "[?roleDefinitionName=='Key Vault Secrets Officer'].id" -o tsv)
+
+          if [ -z "$existing" ]; then
+            echo "Assigning Key Vault Secrets Officer to $SP_OBJECT_ID on $KV_ID"
+            az role assignment create \
+              --assignee-object-id "$SP_OBJECT_ID" \
+              --assignee-principal-type ServicePrincipal \
+              --role "Key Vault Secrets Officer" \
+              --scope "$KV_ID" > /dev/null
+            echo "Waiting for RBAC propagation..."
+            sleep 30
+          else
+            echo "Key Vault Secrets Officer already assigned."
+          fi
 
       - name: Update SMTP secrets and app settings
         shell: bash
@@ -263,11 +307,19 @@ jobs:
           settings+=("ASPNETCORE_ENVIRONMENT=Production")
 
           if [ -n "$AI_NAME" ]; then
-            AI_CONNECTION_STRING=$(az monitor app-insights component show \
-              --app "$AI_NAME" \
+            AI_CONNECTION_STRING=$(az resource show \
+              --name "$AI_NAME" \
               --resource-group "$RG" \
-              --query "connectionString" -o tsv || true)
-            if [ -n "$AI_CONNECTION_STRING" ]; then
+              --resource-type "Microsoft.Insights/components" \
+              --query "properties.ConnectionString" -o tsv || true)
+            if [ -z "$AI_CONNECTION_STRING" ] || [ "$AI_CONNECTION_STRING" = "null" ]; then
+              AI_CONNECTION_STRING=$(az resource show \
+                --name "$AI_NAME" \
+                --resource-group "$RG" \
+                --resource-type "Microsoft.Insights/components" \
+                --query "properties.connectionString" -o tsv || true)
+            fi
+            if [ -n "$AI_CONNECTION_STRING" ] && [ "$AI_CONNECTION_STRING" != "null" ]; then
               settings+=("APPLICATIONINSIGHTS_CONNECTION_STRING=$AI_CONNECTION_STRING")
             fi
           fi
